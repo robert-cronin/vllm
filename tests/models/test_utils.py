@@ -169,6 +169,48 @@ def test_module_load_shared_params_that_are_not_tied_embeddings():
     assert torch.all(mod.gate.weight == torch.Tensor([[1, 2], [3, 4]]))
 
 
+@pytest.mark.cpu_test
+@pytest.mark.usefixtures("dist_init")
+@pytest.mark.parametrize(
+    "checkpoint_name,param_name,expected_shape",
+    [
+        ("experts.fc1.weight", "experts.routed_experts.w13_weight", (2, 128, 32)),
+        ("experts.fc2.weight", "experts.routed_experts.w2_weight", (2, 32, 64)),
+        (
+            "shared_experts.down_proj.weight",
+            "shared_experts.down_proj.weight",
+            (32, 64),
+        ),
+    ],
+)
+def test_aria_moe_load_weights(checkpoint_name, param_name, expected_shape):
+    """Load HF Aria's fused expert names/layout without changing shared weights."""
+    from transformers import AriaTextConfig
+    from transformers.models.aria.modeling_aria import AriaTextMoELayer as HFMoE
+
+    from vllm.model_executor.models.aria import AriaTextModel, AriaTextMoELayer
+
+    config = AriaTextConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        moe_num_experts=2,
+        moe_topk=1,
+        moe_num_shared_experts=1,
+    )
+    weight = HFMoE(config).state_dict()[checkpoint_name]
+    weight.copy_(torch.arange(weight.numel()).reshape(weight.shape))
+    layer = AriaTextMoELayer(config, quant_config=None, prefix="mlp")
+
+    AutoWeightsLoader(layer).load_weights(
+        [(checkpoint_name, weight)], mapper=AriaTextModel.hf_to_vllm_mapper
+    )
+
+    actual = layer.get_parameter(param_name)
+    expected = weight.transpose(-1, -2) if weight.ndim == 3 else weight
+    assert actual.shape == expected_shape
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 class raise_if_cuda_sync:
     def __enter__(self):
         self.previous_debug_mode = torch.cuda.get_sync_debug_mode()
